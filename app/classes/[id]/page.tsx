@@ -36,6 +36,16 @@ type SubmissionRow = {
   submitted_at: string
 }
 
+type TimeChangeRequestRow = {
+  id: string
+  requested_schedule: string
+  next_class_at: string
+  reason: string | null
+  status: string
+  admin_note: string | null
+  created_at: string
+}
+
 export default function ClassWorkspacePage() {
   const params = useParams<{ id: string }>()
   const router = useRouter()
@@ -46,22 +56,28 @@ export default function ClassWorkspacePage() {
   const [classData, setClassData] = useState<ClassRow | null>(null)
   const [teamsUrl, setTeamsUrl] = useState<string>('')
   const [isEnrolled, setIsEnrolled] = useState(false)
-  const [isOwnerTeacher, setIsOwnerTeacher] = useState(false)
+  const [isAssignedTeacher, setIsAssignedTeacher] = useState(false)
+  const [isAdmin, setIsAdmin] = useState(false)
 
   const [assignments, setAssignments] = useState<AssignmentRow[]>([])
   const [submissionsByAssignment, setSubmissionsByAssignment] = useState<
     Record<string, SubmissionRow>
   >({})
+  const [timeRequests, setTimeRequests] = useState<TimeChangeRequestRow[]>([])
 
-  // Teacher edit class state
+  // Edit state (Teachers edit summary + teamsUrl; Admins can also edit title/schedule)
   const [editTitle, setEditTitle] = useState('')
   const [editSummary, setEditSummary] = useState('')
-  const [editRegistrationInfo, setEditRegistrationInfo] = useState('')
-  const [editPrice, setEditPrice] = useState('0')
   const [editSchedule, setEditSchedule] = useState('')
   const [editTeamsUrl, setEditTeamsUrl] = useState('')
   const [savingClass, setSavingClass] = useState(false)
   const [togglingLive, setTogglingLive] = useState(false)
+
+  // Teacher 24-hour advance time change request state
+  const [requestedSchedule, setRequestedSchedule] = useState('')
+  const [nextClassDateTime, setNextClassDateTime] = useState('')
+  const [timeChangeReason, setTimeChangeReason] = useState('')
+  const [submittingTimeReq, setSubmittingTimeReq] = useState(false)
 
   // Teacher new homework assignment state
   const [hwTitle, setHwTitle] = useState('')
@@ -69,7 +85,7 @@ export default function ClassWorkspacePage() {
   const [durationMinutes, setDurationMinutes] = useState('120')
   const [creatingHw, setCreatingHw] = useState(false)
 
-  // Student file upload state per assignment
+  // Student file upload state
   const [selectedFiles, setSelectedFiles] = useState<Record<string, File | null>>({})
   const [busyAssignmentId, setBusyAssignmentId] = useState<string | null>(null)
 
@@ -91,11 +107,10 @@ export default function ClassWorkspacePage() {
     }
     setUser(currentUser)
 
-    const { data: cls, error: clsErr } = await supabase
-      .from('classes')
-      .select('*')
-      .eq('id', classId)
-      .single()
+    const [{ data: cls, error: clsErr }, { data: profile }] = await Promise.all([
+      supabase.from('classes').select('*').eq('id', classId).single(),
+      supabase.from('profiles').select('role').eq('id', currentUser.id).maybeSingle(),
+    ])
 
     if (clsErr || !cls) {
       setErrorMessage('Class not found.')
@@ -106,27 +121,27 @@ export default function ClassWorkspacePage() {
     const typedClass = cls as ClassRow
     setClassData(typedClass)
 
-    const owner = typedClass.teacher_id === currentUser.id
-    setIsOwnerTeacher(owner)
+    const adminFlag = (profile?.role ?? '').trim().toLowerCase() === 'admin'
+    const assignedTeacher = typedClass.teacher_id === currentUser.id
+    setIsAdmin(adminFlag)
+    setIsAssignedTeacher(assignedTeacher)
 
     const { data: enrollment } = await supabase
       .from('enrollments')
       .select('id')
       .eq('class_id', classId)
       .eq('user_id', currentUser.id)
+      .eq('payment_status', 'paid')
       .maybeSingle()
 
     const enrolled = Boolean(enrollment)
     setIsEnrolled(enrolled)
 
-    // Populate teacher edit fields if they own this class
     setEditTitle(typedClass.title)
     setEditSummary(typedClass.summary)
-    setEditRegistrationInfo(typedClass.registration_info)
-    setEditPrice(String(typedClass.price))
     setEditSchedule(typedClass.schedule)
 
-    if (enrolled || owner) {
+    if (enrolled || assignedTeacher || adminFlag) {
       const { data: priv } = await supabase
         .from('class_private_details')
         .select('teams_url')
@@ -160,6 +175,16 @@ export default function ClassWorkspacePage() {
         })
         setSubmissionsByAssignment(subMap)
       }
+
+      if (assignedTeacher || adminFlag) {
+        const { data: reqRows } = await supabase
+          .from('schedule_change_requests')
+          .select('id, requested_schedule, next_class_at, reason, status, admin_note, created_at')
+          .eq('class_id', classId)
+          .order('created_at', { ascending: false })
+
+        setTimeRequests((reqRows as TimeChangeRequestRow[]) ?? [])
+      }
     }
 
     setLoading(false)
@@ -171,8 +196,10 @@ export default function ClassWorkspacePage() {
     }
   }, [classId])
 
+  const canManageClass = isAssignedTeacher || isAdmin
+
   async function handleToggleLive() {
-    if (!classData || !isOwnerTeacher) return
+    if (!classData || !canManageClass) return
     setTogglingLive(true)
     setErrorMessage('')
     setStatusMessage('')
@@ -199,21 +226,20 @@ export default function ClassWorkspacePage() {
 
   async function handleSaveClassEdits(e: React.FormEvent) {
     e.preventDefault()
-    if (!classData || !isOwnerTeacher) return
+    if (!classData || !canManageClass) return
 
     setSavingClass(true)
     setErrorMessage('')
     setStatusMessage('')
 
+    // Teachers update summary only; Admins can also update title & schedule
+    const updatePayload = isAdmin
+      ? { title: editTitle, summary: editSummary, schedule: editSchedule }
+      : { summary: editSummary }
+
     const { error: clsUpdateErr } = await supabase
       .from('classes')
-      .update({
-        title: editTitle,
-        summary: editSummary,
-        registration_info: editRegistrationInfo,
-        price: Number(editPrice),
-        schedule: editSchedule,
-      })
+      .update(updatePayload)
       .eq('id', classData.id)
 
     if (clsUpdateErr) {
@@ -229,25 +255,70 @@ export default function ClassWorkspacePage() {
 
     setSavingClass(false)
     if (privUpdateErr) {
-      setErrorMessage(`Saved class info, but Teams link failed: ${privUpdateErr.message}`)
+      setErrorMessage(`Saved summary, but Teams link failed: ${privUpdateErr.message}`)
       return
     }
 
     setTeamsUrl(editTeamsUrl)
     setClassData({
       ...classData,
-      title: editTitle,
-      summary: editSummary,
-      registration_info: editRegistrationInfo,
-      price: Number(editPrice),
-      schedule: editSchedule,
+      ...updatePayload,
     })
-    setStatusMessage('Your class changes have been saved.')
+    setStatusMessage('Class details updated.')
+  }
+
+  async function handleSubmitTimeChangeRequest(e: React.FormEvent) {
+    e.preventDefault()
+    if (!classData || !user || !isAssignedTeacher) return
+
+    setErrorMessage('')
+    setStatusMessage('')
+
+    const nextClassMs = new Date(nextClassDateTime).getTime()
+    const hoursUntilClass = (nextClassMs - Date.now()) / (1000 * 60 * 60)
+
+    if (Number.isNaN(nextClassMs) || hoursUntilClass < 24) {
+      setErrorMessage(
+        'Time change requests must be submitted at least 24 hours before the next scheduled class.'
+      )
+      return
+    }
+
+    setSubmittingTimeReq(true)
+
+    const { error: reqErr } = await supabase.from('schedule_change_requests').insert({
+      class_id: classData.id,
+      teacher_id: user.id,
+      teacher_email: user.email,
+      current_schedule: classData.schedule,
+      requested_schedule: requestedSchedule,
+      next_class_at: new Date(nextClassDateTime).toISOString(),
+      reason: timeChangeReason || null,
+    })
+
+    if (reqErr) {
+      setSubmittingTimeReq(false)
+      setErrorMessage(reqErr.message)
+      return
+    }
+
+    // Notify admin inside the website
+    await supabase.from('admin_notifications').insert({
+      title: `Time Change Request: ${classData.title}`,
+      message: `${user.email} requested changing schedule from "${classData.schedule}" to "${requestedSchedule}".`,
+    })
+
+    setSubmittingTimeReq(false)
+    setRequestedSchedule('')
+    setNextClassDateTime('')
+    setTimeChangeReason('')
+    setStatusMessage('Time change request sent to the admin for approval.')
+    await loadWorkspace()
   }
 
   async function handleCreateAssignment(e: React.FormEvent) {
     e.preventDefault()
-    if (!classData || !isOwnerTeacher) return
+    if (!classData || !canManageClass) return
 
     setCreatingHw(true)
     setErrorMessage('')
@@ -285,9 +356,8 @@ export default function ClassWorkspacePage() {
       return
     }
 
-    // Enforce 1 file per assignment on the frontend too (database also enforces unique constraint)
     if (submissionsByAssignment[assignment.id]) {
-      setErrorMessage('You already uploaded a file. Delete your old file first before uploading a new one.')
+      setErrorMessage('Delete your old file first before uploading a new one.')
       return
     }
 
@@ -331,7 +401,6 @@ export default function ClassWorkspacePage() {
     setErrorMessage('')
     setStatusMessage('')
 
-    // Delete file from private storage bucket
     const { error: storageErr } = await supabase.storage
       .from('homework')
       .remove([sub.file_path])
@@ -342,7 +411,6 @@ export default function ClassWorkspacePage() {
       return
     }
 
-    // Delete submission row so student can upload 1 replacement file while open
     const { error: dbErr } = await supabase
       .from('submissions')
       .delete()
@@ -372,8 +440,7 @@ export default function ClassWorkspacePage() {
     )
   }
 
-  // If a student is NOT registered (and isn't the teacher who owns the class), show summary + register prompt
-  if (!isEnrolled && !isOwnerTeacher) {
+  if (!isEnrolled && !canManageClass) {
     return (
       <main className="min-h-screen bg-gradient-to-b from-slate-50 to-slate-100 p-6 md:p-10">
         <div className="max-w-2xl mx-auto bg-white border border-slate-200 rounded-2xl p-6 md:p-8 shadow-sm space-y-5">
@@ -382,7 +449,7 @@ export default function ClassWorkspacePage() {
           </Link>
           <div className="flex items-center justify-between gap-4">
             <h1 className="text-2xl font-bold text-slate-900">{classData.title}</h1>
-            <span className="text-lg font-bold text-slate-900">${classData.price}</span>
+            <span className="text-lg font-bold text-slate-900">{classData.price} SAR</span>
           </div>
           <p className="text-slate-700 leading-relaxed">{classData.summary}</p>
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm text-slate-700">
@@ -392,7 +459,7 @@ export default function ClassWorkspacePage() {
             href={`/register/${classData.id}`}
             className="block text-center w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 rounded-xl transition"
           >
-            Register & Pay to Unlock Schedule, Teams Link & Homework
+            Register & Pay via STC Pay
           </Link>
         </div>
       </main>
@@ -407,7 +474,7 @@ export default function ClassWorkspacePage() {
             ← Back to All Classes
           </Link>
           <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-100 text-emerald-800">
-            {isOwnerTeacher ? 'Teacher Owner' : 'Enrolled Student'}
+            {isAdmin ? 'Admin' : isAssignedTeacher ? 'Assigned Teacher' : 'Enrolled Student'}
           </span>
         </div>
 
@@ -430,7 +497,7 @@ export default function ClassWorkspacePage() {
               <p className="text-slate-600 mt-1">{classData.summary}</p>
             </div>
 
-            {isOwnerTeacher && (
+            {canManageClass && (
               <button
                 onClick={handleToggleLive}
                 disabled={togglingLive}
@@ -491,9 +558,7 @@ export default function ClassWorkspacePage() {
             </div>
           ) : (
             assignments.map((hw) => {
-              const nowMs = Date.now()
-              const closesMs = new Date(hw.closes_at).getTime()
-              const isOpen = nowMs <= closesMs
+              const isOpen = Date.now() <= new Date(hw.closes_at).getTime()
               const existingSub = submissionsByAssignment[hw.id]
               const isBusy = busyAssignmentId === hw.id
 
@@ -511,9 +576,7 @@ export default function ClassWorkspacePage() {
                     </div>
                     <span
                       className={`text-xs font-semibold px-3 py-1 rounded-full ${
-                        isOpen
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'bg-slate-100 text-slate-600'
+                        isOpen ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'
                       }`}
                     >
                       {isOpen
@@ -572,142 +635,68 @@ export default function ClassWorkspacePage() {
           )}
         </section>
 
-        {/* Teacher-Only Controls (Only shown when logged-in teacher owns this class) */}
-        {isOwnerTeacher && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2">
-            {/* Open Timed Homework Form */}
-            <form
-              onSubmit={handleCreateAssignment}
-              className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
-            >
-              <h2 className="text-xl font-bold text-slate-900">Open Homework Submission</h2>
-              <p className="text-xs text-slate-500">
-                Automatically closes after the timer expires.
-              </p>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Assignment Title
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={hwTitle}
-                  onChange={(e) => setHwTitle(e.target.value)}
-                  placeholder="e.g., Lab 2: SQL Joins"
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Instructions
-                </label>
-                <textarea
-                  rows={2}
-                  value={hwInstructions}
-                  onChange={(e) => setHwInstructions(e.target.value)}
-                  placeholder="Optional instructions for students..."
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Open Duration (Minutes)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={durationMinutes}
-                  onChange={(e) => setDurationMinutes(e.target.value)}
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={creatingHw}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold py-2.5 rounded-xl transition"
+        {/* Teacher / Admin Management Controls */}
+        {canManageClass && (
+          <div className="space-y-6 pt-2">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Edit Class Summary & Teams Link */}
+              <form
+                onSubmit={handleSaveClassEdits}
+                className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
               >
-                {creatingHw ? 'Opening...' : 'Open Timed Homework'}
-              </button>
-            </form>
+                <h2 className="text-xl font-bold text-slate-900">
+                  {isAdmin ? 'Edit Class (Admin)' : 'Edit Summary & Teams Link'}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {isAdmin
+                    ? 'As admin, you can update title, schedule, summary, and Teams link.'
+                    : 'You can update the class summary and Microsoft Teams link.'}
+                </p>
 
-            {/* Edit Own Class Form */}
-            <form
-              onSubmit={handleSaveClassEdits}
-              className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
-            >
-              <h2 className="text-xl font-bold text-slate-900">Edit Your Class Details</h2>
-              <p className="text-xs text-slate-500">
-                Only you (the creator of this class) can edit these settings.
-              </p>
+                {isAdmin && (
+                  <>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">Title</label>
+                      <input
+                        type="text"
+                        required
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">
+                        Schedule
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editSchedule}
+                        onChange={(e) => setEditSchedule(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                      />
+                    </div>
+                  </>
+                )}
 
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Title</label>
-                <input
-                  type="text"
-                  required
-                  value={editTitle}
-                  onChange={(e) => setEditTitle(e.target.value)}
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Schedule</label>
-                <input
-                  type="text"
-                  required
-                  value={editSchedule}
-                  onChange={(e) => setEditSchedule(e.target.value)}
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Summary (What to Expect)
-                </label>
-                <textarea
-                  required
-                  rows={2}
-                  value={editSummary}
-                  onChange={(e) => setEditSummary(e.target.value)}
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Registration Info
-                </label>
-                <textarea
-                  required
-                  rows={2}
-                  value={editRegistrationInfo}
-                  onChange={(e) => setEditRegistrationInfo(e.target.value)}
-                  className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-1">Price ($)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Summary (What to Expect)
+                  </label>
+                  <textarea
                     required
-                    value={editPrice}
-                    onChange={(e) => setEditPrice(e.target.value)}
+                    rows={3}
+                    value={editSummary}
+                    onChange={(e) => setEditSummary(e.target.value)}
                     className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
                   />
                 </div>
+
                 <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-1">Teams Link</label>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Microsoft Teams Link
+                  </label>
                   <input
                     type="url"
                     required
@@ -716,16 +705,172 @@ export default function ClassWorkspacePage() {
                     className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
                   />
                 </div>
-              </div>
 
-              <button
-                type="submit"
-                disabled={savingClass}
-                className="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold py-2.5 rounded-xl transition"
+                <button
+                  type="submit"
+                  disabled={savingClass}
+                  className="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold py-2.5 rounded-xl transition"
+                >
+                  {savingClass ? 'Saving...' : 'Save Changes'}
+                </button>
+              </form>
+
+              {/* Open Timed Homework Form */}
+              <form
+                onSubmit={handleCreateAssignment}
+                className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
               >
-                {savingClass ? 'Saving...' : 'Save Class Changes'}
-              </button>
-            </form>
+                <h2 className="text-xl font-bold text-slate-900">Open Homework Submission</h2>
+                <p className="text-xs text-slate-500">
+                  Automatically closes after the timer expires.
+                </p>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Assignment Title
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={hwTitle}
+                    onChange={(e) => setHwTitle(e.target.value)}
+                    placeholder="e.g., Lab 2: SQL Joins"
+                    className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Instructions
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={hwInstructions}
+                    onChange={(e) => setHwInstructions(e.target.value)}
+                    placeholder="Optional instructions for students..."
+                    className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Open Duration (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={durationMinutes}
+                    onChange={(e) => setDurationMinutes(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={creatingHw}
+                  className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold py-2.5 rounded-xl transition"
+                >
+                  {creatingHw ? 'Opening...' : 'Open Timed Homework'}
+                </button>
+              </form>
+            </div>
+
+            {/* Teacher 24-Hour Advance Time-Change Request Section */}
+            {isAssignedTeacher && (
+              <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
+                <div>
+                  <h2 className="text-xl font-bold text-slate-900">
+                    Request Class Time Change
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Must be submitted at least <strong>24 hours before</strong> the next scheduled class. Admin will accept or deny your request.
+                  </p>
+                </div>
+
+                <form onSubmit={handleSubmitTimeChangeRequest} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Next Scheduled Class Date & Time
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={nextClassDateTime}
+                      onChange={(e) => setNextClassDateTime(e.target.value)}
+                      className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Proposed New Schedule
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={requestedSchedule}
+                      onChange={(e) => setRequestedSchedule(e.target.value)}
+                      placeholder="e.g., Mondays & Wednesdays • 8:00 PM - 9:30 PM"
+                      className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Reason (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={timeChangeReason}
+                      onChange={(e) => setTimeChangeReason(e.target.value)}
+                      placeholder="e.g., Moving session 1 hour later starting next week"
+                      className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <button
+                      type="submit"
+                      disabled={submittingTimeReq}
+                      className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold px-5 py-2.5 rounded-xl transition"
+                    >
+                      {submittingTimeReq ? 'Submitting Request...' : 'Submit Time Change Request'}
+                    </button>
+                  </div>
+                </form>
+
+                {timeRequests.length > 0 && (
+                  <div className="border-t border-slate-100 pt-4 space-y-2">
+                    <h3 className="text-sm font-semibold text-slate-700">Your Previous Requests</h3>
+                    {timeRequests.map((r) => (
+                      <div
+                        key={r.id}
+                        className="text-xs bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <span className="font-semibold text-slate-900">{r.requested_schedule}</span>
+                          {r.admin_note && (
+                            <span className="text-red-700 ml-2">— Admin note: {r.admin_note}</span>
+                          )}
+                        </div>
+                        <span
+                          className={`font-bold uppercase px-2 py-0.5 rounded-full ${
+                            r.status === 'approved'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : r.status === 'denied'
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {r.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         )}
       </div>

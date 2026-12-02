@@ -5,13 +5,21 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { createClient } from '@/utils/supabase'
 
+type TeacherOption = {
+  id: string
+  email: string | null
+  full_name: string | null
+}
+
 export default function NewClassPage() {
   const supabase = createClient()
   const router = useRouter()
 
   const [checkingRole, setCheckingRole] = useState(true)
-  const [isTeacher, setIsTeacher] = useState(false)
+  const [isAdmin, setIsAdmin] = useState(false)
+  const [teachers, setTeachers] = useState<TeacherOption[]>([])
 
+  const [selectedTeacherId, setSelectedTeacherId] = useState('')
   const [title, setTitle] = useState('')
   const [summary, setSummary] = useState('')
   const [registrationInfo, setRegistrationInfo] = useState('')
@@ -24,7 +32,7 @@ export default function NewClassPage() {
   const [error, setError] = useState('')
 
   useEffect(() => {
-    async function verifyTeacher() {
+    async function verifyAdminAndLoadTeachers() {
       const {
         data: { user },
       } = await supabase.auth.getUser()
@@ -38,15 +46,27 @@ export default function NewClassPage() {
         .from('profiles')
         .select('role')
         .eq('id', user.id)
-        .single()
+        .maybeSingle()
 
-      if (profile?.role === 'teacher') {
-        setIsTeacher(true)
+      if ((profile?.role ?? '').trim().toLowerCase() !== 'admin') {
+        setIsAdmin(false)
+        setCheckingRole(false)
+        return
       }
+
+      setIsAdmin(true)
+
+      const { data: teacherRows } = await supabase
+        .from('profiles')
+        .select('id, email, full_name')
+        .eq('role', 'teacher')
+        .order('email', { ascending: true })
+
+      setTeachers((teacherRows as TeacherOption[]) ?? [])
       setCheckingRole(false)
     }
 
-    verifyTeacher()
+    verifyAdminAndLoadTeachers()
   }, [])
 
   async function handleCreateClass(e: React.FormEvent) {
@@ -63,11 +83,10 @@ export default function NewClassPage() {
       return
     }
 
-    // 1. Insert the public class details
     const { data: createdClass, error: classError } = await supabase
       .from('classes')
       .insert({
-        teacher_id: user.id,
+        teacher_id: selectedTeacherId || null,
         title,
         summary,
         registration_info: registrationInfo,
@@ -85,7 +104,6 @@ export default function NewClassPage() {
       return
     }
 
-    // 2. Store the private Teams link separately
     const { error: privateError } = await supabase
       .from('class_private_details')
       .insert({
@@ -108,13 +126,13 @@ export default function NewClassPage() {
     return <main className="min-h-screen bg-slate-50 p-10 text-slate-600">Checking permissions...</main>
   }
 
-  if (!isTeacher) {
+  if (!isAdmin) {
     return (
       <main className="min-h-screen bg-slate-50 p-10">
         <div className="max-w-lg mx-auto bg-white border border-red-200 rounded-2xl p-6">
-          <h1 className="text-xl font-bold text-slate-900">Teacher Access Only</h1>
+          <h1 className="text-xl font-bold text-slate-900">Admin Access Only</h1>
           <p className="text-sm text-slate-600 mt-2">
-            Only accounts with the teacher role can open new classes.
+            Only administrators can open new classes.
           </p>
           <Link href="/" className="inline-block mt-4 text-sm text-blue-600 hover:underline">
             ← Back to Home
@@ -134,10 +152,35 @@ export default function NewClassPage() {
         <div className="bg-white border border-slate-200 rounded-2xl p-6 md:p-8 shadow-sm mt-4">
           <h1 className="text-2xl font-bold text-slate-900">Open a New Class</h1>
           <p className="text-sm text-slate-600 mt-1">
-            Publish a new course to the catalog. Teams links stay hidden until students register and you start the class.
+            Publish a new course and assign it to a teacher.
           </p>
 
           <form onSubmit={handleCreateClass} className="mt-6 space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">
+                Assign Teacher
+              </label>
+              <select
+                value={selectedTeacherId}
+                onChange={(e) => setSelectedTeacherId(e.target.value)}
+                className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-900 bg-white"
+              >
+                <option value="">-- Unassigned (Assign Later) --</option>
+                {teachers.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.email ?? t.full_name ?? t.id}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-slate-500 mt-1">
+                Need to promote a user to teacher first? Go to{' '}
+                <Link href="/admin/teachers" className="text-blue-600 hover:underline">
+                  Manage Teachers & Schedules
+                </Link>
+                .
+              </p>
+            </div>
+
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">Class Title</label>
               <input
@@ -159,28 +202,26 @@ export default function NewClassPage() {
                 rows={3}
                 value={summary}
                 onChange={(e) => setSummary(e.target.value)}
-                placeholder="Describe what students will learn..."
                 className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
               />
             </div>
 
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">
-                How to Register & Course Details (Shown Before Registration)
+                How to Register & Course Details
               </label>
               <textarea
                 required
                 rows={2}
                 value={registrationInfo}
                 onChange={(e) => setRegistrationInfo(e.target.value)}
-                placeholder="e.g., Includes 8 live sessions and weekly graded homework. Complete payment to claim a seat."
                 className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Price ($)</label>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Price (SAR)</label>
                 <input
                   type="number"
                   min="0"
@@ -208,7 +249,7 @@ export default function NewClassPage() {
 
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">
-                Class Schedule (Revealed After Registration)
+                Class Schedule
               </label>
               <input
                 type="text"
